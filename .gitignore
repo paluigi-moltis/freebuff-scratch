@@ -1,0 +1,73 @@
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+*.swp
+*~
+
+# Logs, temp and cache
+*.log
+tmp/
+.cache/
+.tmp/
+
+# Node / TypeScript
+node_modules/
+dist/
+build/
+.next/
+.nuxt/
+.turbo/
+coverage/
+*.tsbuildinfo
+.npm/
+.pnpm-store/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Rust
+target/
+
+# Go
+bin/
+*.test
+
+# Java / Kotlin / Gradle
+*.class
+*.jar
+.gradle/
+out/
+
+# C# / .NET
+obj/
+
+# Ruby
+.bundle/
+vendor/bundle/
+
+# Local data and artefacts
+*.sqlite
+*.sqlite3
+*.db
