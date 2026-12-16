@@ -1,0 +1,225 @@
+# s3-explorer — design
+
+Date: 2026-12-15
+Status: approved — built 2026-12-15 (see Builder notes at the end)
+
+## Intent
+
+A fast, read-only desktop and mobile viewer for any S3-compatible object storage.
+The user points it at one endpoint (AWS S3, Cloudflare R2, Backblaze B2, Wasabi, or a self-hosted server such as RustFS), lists buckets, browses files, filters the whole bucket by name fragment, type and size, and downloads files.
+
+**Why:** one small app instead of a different web console for each provider. Buckets can hold tens of thousands of files, and the app must stay responsive while it lists, filters or downloads.
+
+**I think this is for:** the user (and people like them) who keep files on one or more S3-compatible services and want one quick viewer. Correct me if that is wrong.
+
+## Goals
+
+- Connect to any S3-compatible endpoint with an access key and a secret key.
+- List buckets, and browse folders and objects inside a bucket.
+- Filter the **whole bucket** by name fragment, file type and size range, with sorting.
+- Download an object to a local file, with progress and cancel.
+- Stay smooth on buckets with tens of thousands of objects, on desktop (Windows, Linux, macOS) and mobile (Android, iOS).
+- Work first with S3-compatible servers such as RustFS. AWS S3 and R2 are the next targets. MinIO is not a test target.
+
+## Non-goals (v1)
+
+- No upload, delete, rename, copy, move, or bucket administration.
+- No file preview inside the app (download to view).
+- No object versioning, tags, metadata editing, presigned URL sharing, or multi-select actions.
+- No offline browsing of a bucket (the SQLite index only serves filters; it is not a mirror of contents).
+- No support for websites or app-store packaging.
+- No self-signed HTTPS certificates in v1. Use `http://` on a local network or a trusted certificate. (See "Known limits".)
+
+## Anti-goals
+
+- The app freezes or stutters while it lists, scans, filters, or downloads.
+- A plain browse of a bucket triggers a full scan.
+- The secret key is stored in plain text, written to logs, or sent anywhere except the S3 endpoint.
+- One action blocks another: a scan or download must not stop the user from browsing.
+
+## Constraints
+
+- `ListObjectsV2` returns at most 1000 keys per call, and pages by a continuation token. Only prefix filtering happens on the server. Name-fragment, type and size filters need the full key list on the client.
+- A listing has no content type. The type filter is derived from the key's file extension.
+- The project lives at `ideas/s3-explorer/` and is self-contained (see root `AGENTS.md`).
+- Flutter stable, Dart 3. Targets: Windows, Linux, macOS, Android, iOS.
+
+## Approaches
+
+| # | Approach | How it works | Trade-off |
+| --- | --- | --- | --- |
+| A | Live listing only | Browse and filter with `ListObjectsV2` prefix and delimiter; filter the loaded pages in memory. | Simple and always fresh. But whole-bucket filters would require paging the entire bucket on every search, and results are limited to what was loaded. |
+| B | Scan into a local SQLite index | Background scan of the bucket into SQLite; browsing and filtering both query the index. | Fast filters, works offline for the scanned state. But browsing waits for a scan, and results go stale until a rescan. |
+| C | **Hybrid (chosen)** | Plain browsing uses live `ListObjectsV2` paging. When a filter is active, browse data comes from a local SQLite index filled by an optional background scan. | Browsing is always live and starts at once. Filters are fast after one scan. More parts: pager, scanner, index, and a switch between the two sources. |
+
+**Chosen: C**, because whole-bucket filtering cannot be done live without a full scan, but browsing should not pay that cost.
+
+## Decisions from the discussion
+
+- Read-only plus download for v1.
+- Filters apply to the whole bucket, not only the current folder.
+- S3-compatible servers (including RustFS) are the main target. MinIO is low priority because its open-source server is being phased out.
+- The type filter uses the file extension, because the list API returns no content type.
+
+## Design
+
+### Idea layout
+
+```
+ideas/s3-explorer/
+├── README.md              # what it is, commands, env table, notes
+├── AGENTS.md              # stack, commands, constraints for agents
+├── CLAUDE.md
+├── .env.example
+├── .gitignore
+├── pubspec.yaml / pubspec.lock
+├── lib/
+│   ├── main.dart
+│   ├── app/               # shell, routing, theme
+│   ├── storage/           # StorageClient interface + own http/SigV4 client
+│   ├── index/             # SQLite schema, scan isolate, filter queries
+│   ├── features/          # connect, buckets, browser, filters, downloads
+│   └── models/            # profile, bucket, object node, filter
+├── test/                  # unit + widget tests, fake storage client
+├── docs/design.md         # this file
+└── android/ ios/ linux/ macos/ windows/   # generated by `flutter create`
+```
+
+No environment variables are needed at runtime: the user enters the endpoint and credentials in the app. `.env.example` stays as a note that says so and holds optional dev-only values for the RustFS smoke test (`RUSTFS_ENDPOINT`, `RUSTFS_ACCESS_KEY`, `RUSTFS_SECRET_KEY`).
+
+### Packages (my calls, open to change if a risk shows up)
+
+- **S3 access:** `s3_client` 1.1.0 was inspected and rejected: it has no `listBuckets` method and cannot pass a continuation token. The fallback applies: a minimal GET-only `package:http` + SigV4 client in `lib/storage/`. The rest of the app does not depend on client-internal types.
+- **Index:** `sqlite3` ^3.9.3 with native assets and `path_provider`. Plain SQL, no ORM. `sqlite3_flutter_libs` is end-of-life and is not used.
+- **Secrets:** `flutter_secure_storage` for the secret key; the profile metadata (name, endpoint, region, access key, path-style flag) lives in SQLite.
+- **File save:** `file_selector` on desktop. On Android and iOS, save into the app's documents/downloads folder (from `path_provider`) and show the path. Mobile save dialogs are not in v1.
+- **State:** plain Dart controllers (for example `ChangeNotifier`) with constructor injection. No state-management framework in v1.
+
+### Storage layer
+
+One interface, `StorageClient`, with:
+
+- `listBuckets()` → list of buckets (name, creation date).
+- `listPage(bucket, prefix, delimiter, continuationToken)` → one page: objects (key, size, last-modified), common prefixes, next token, `isTruncated`.
+- `openObject(bucket, key)` → a byte stream plus total length.
+- Cancellation for every call (a cancel token; the client closes the per-request HTTP client).
+
+Two implementations: the HTTP + SigV4 client (`S3StorageClient`), and a fake in-memory client for tests and for widget tests with 50,000+ keys.
+
+Connection rules:
+
+- Path-style addressing is **on** by default. It works for RustFS and most self-hosted servers. The user can turn it off for virtual-hosted providers.
+- Region defaults to `us-east-1`. RustFS accepts any region; AWS and R2 users set their own.
+- Errors map to clear messages: bad credentials (`403`), bucket or key not found, endpoint unreachable, TLS failure, timeout. The raw secret is never logged or shown.
+
+### Screens
+
+**Connect.** Form with: profile name, endpoint URL, region, access key, secret key, path-style switch. "Test and save" runs `listBuckets` before it saves. Saved profiles can be picked again, edited, or deleted. On Linux, if no keyring is available, the app asks for the secret key on each start instead of storing it.
+
+**Buckets (desktop: left rail; mobile: first screen).** List of buckets. Select one to open the browser.
+
+**Browser.** A breadcrumb of the current prefix, plus a filter bar.
+
+- **No filter active:** live listing for the current prefix with delimiter `/`. Folders (common prefixes) first, then objects. One page = 1000 keys; fetch the next page when the user scrolls near the end of the loaded rows, keeping one page of lookahead. When the prefix changes, cancel the in-flight request and clear the list. A failed page shows an inline error with a Retry button; already loaded rows stay visible.
+- **Filter active:** the list comes from the index for the whole bucket. Only objects appear, never folders (my call: folders have no type or size to filter on). Rows show the full key path. Sorting by name, size and last-modified, ascending or descending; default is name, ascending.
+- **Rows:** fixed height; name, size, modified date. Folders open on tap or click. An object opens a small action menu with **Download**. On desktop, right-click opens the same menu.
+
+**Filters.** Name fragment (substring of the full key, case-insensitive), type (categories from the extension: images, video, audio, documents, archives, code/text, other; "any" is allowed), size range (presets plus custom minimum and maximum in bytes/KB/MB/GB). Filters change 250 ms after the last keystroke. Clearing all filters returns to the live listing.
+
+**Scan status.** The first time any filter is activated for a bucket, a scan starts. While it runs, a banner shows "Scanning… N objects found" with Cancel and Rescan buttons. Filter results appear as the index fills and update in batches, so "0 results" while scanning means "none so far". When the scan completes, the banner shows the total and the scan time. A **Rescan** button clears the bucket's index rows and scans again. A scan can run while the user browses or downloads. If the scan fails (for example a dropped connection), the rows already indexed stay usable, and the banner shows the error with Retry and Rescan.
+
+**Downloads.** The user picks a name and folder on desktop; mobile saves autonomously. The object streams to `<name>.part`, then renames to `<name>` on success. A cancel or an error deletes the `.part` file. A bottom bar shows progress (bytes and percent when size is known), speed is not shown in v1. Downloads run one at a time; starting another queues it. The user can keep browsing and filtering during a download.
+
+### Index and scan
+
+One SQLite database file in the app support directory, in WAL mode.
+
+```sql
+CREATE TABLE IF NOT EXISTS profiles (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  name         TEXT    NOT NULL,
+  endpoint     TEXT    NOT NULL,
+  region       TEXT    NOT NULL,
+  access_key   TEXT    NOT NULL,
+  path_style   INTEGER NOT NULL DEFAULT 1,
+  created_utc  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS scopes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  profile_id INTEGER NOT NULL,
+  endpoint   TEXT    NOT NULL,
+  bucket     TEXT    NOT NULL,
+  UNIQUE (profile_id, endpoint, bucket)
+);
+
+CREATE TABLE IF NOT EXISTS objects (
+  id           INTEGER PRIMARY KEY,
+  scope_id     INTEGER NOT NULL,
+  key          TEXT    NOT NULL,
+  key_lower    TEXT    NOT NULL,
+  size_bytes   INTEGER NOT NULL,
+  modified_utc INTEGER NOT NULL,   -- epoch seconds, 0 if unknown
+  type         TEXT    NOT NULL,   -- category from the extension
+  UNIQUE (scope_id, key)
+);
+
+CREATE INDEX IF NOT EXISTS objects_by_name ON objects (scope_id, key COLLATE NOCASE, key);
+CREATE INDEX IF NOT EXISTS objects_by_size ON objects (scope_id, size_bytes);
+CREATE INDEX IF NOT EXISTS objects_by_modified ON objects (scope_id, modified_utc);
+
+-- Trigram index for case-insensitive substring search on fragments of 3+ characters.
+CREATE VIRTUAL TABLE IF NOT EXISTS objects_search USING fts5(
+  key_lower,
+  content='objects',
+  content_rowid='id',
+  tokenize='trigram'
+);
+
+CREATE TABLE IF NOT EXISTS scans (
+  scope_id      INTEGER PRIMARY KEY,
+  state         TEXT    NOT NULL,   -- idle | waiting | scanning | complete | failed
+  started_utc   INTEGER,
+  finished_utc  INTEGER,
+  last_error    TEXT,
+  scanned_count INTEGER NOT NULL DEFAULT 0
+);
+```
+
+- **Scope:** `(profile, endpoint, bucket)`, where the profile's stored id is local and the endpoint string is part of the key. Two profiles that point at the same bucket keep separate indexes. Changing a profile's endpoint or bucket resets nothing; a different endpoint gets a different scope.
+- **Scan:** `ListObjectsV2` with no delimiter and no prefix, pages of 1000, one page at a time. Each page is inserted in one transaction with a prepared statement (upsert on conflict, so a crash and re-run does not duplicate rows). The scan updates `scans.scanned_count` per page. It stops when `isTruncated` is false, or when cancelled. The scan does not list folders separately; every object key is stored.
+- **One scan at a time (my call):** one scan runs at a time. A scan keeps running if the user opens another bucket. If a filter in another bucket needs a scan, that scan waits (state `waiting` in the banner) until the current one ends or is cancelled.
+- **Restart after cancel or error (my call):** a new scan for an unfinished bucket starts again from the first page and keeps the rows already indexed (upsert only). Only **Rescan** clears the bucket's rows first. The scan does not store a continuation token, so a bucket is never half-scanned from an old token.
+- **Isolation (my call):** the scan and its SQLite writes run in a background isolate that owns its own write connection and the `s3_client` instance. The UI reads through a separate read connection. WAL mode lets readers and the one writer run at the same time, and nothing on the UI isolate parses XML or writes rows. Progress comes back over a port in small messages, batched to at most a few per second.
+- **Filter query:** `WHERE o.scope_id = ?` plus optional fragment, `o.type = ?`, `o.size_bytes BETWEEN ? AND ?`, sorted and paged with `LIMIT ? OFFSET ?` (200 rows). Fragments of 3+ characters use the `objects_search` FTS5 trigram index when a capped probe shows fewer than 256 matches; shorter fragments and broader matches use a literal `instr(o.key_lower, ?) > 0` scan, which is faster when many keys match. Sorting by name uses `objects_by_name` for unfiltered pages. The fragment is a case-insensitive literal substring anywhere in the key. The UI asks for the next page near the end of the list.
+- **Freshness:** the index reflects the state at scan time. The banner shows the scan time and the Rescan button. No automatic refresh or incremental sync in v1.
+
+### Performance rules
+
+- Never `await` inside `build`. Controllers load and hold state; widgets only render it.
+- Use `ListView.builder` with a fixed row height (no intrinsic layout of all rows).
+- Page size 1000 for live listing, with one page of lookahead; cancel stale requests on prefix change.
+- 250 ms debounce on the name fragment field; cancel the previous SQL query when a new filter arrives.
+- SQLite writes: one transaction per 1000-key page; no per-row autocommit.
+- Scan isolate: small status messages; no per-object messages to the UI.
+- Downloads stream in chunks to disk; never load a whole object into memory.
+- Acceptance check: with a fake client of 50,000 keys, scrolling the live list, completing a scan, and running a filter must not block the UI thread for more than one frame (about 16 ms) at a time. Tests use a fake client; the RustFS smoke test uses real keys.
+
+### Known limits
+
+- Self-signed certificates are not supported in v1. The custom HTTP client would need a trusted-certificate option to add this.
+- Android and iOS builds compile and run, but mobile-specific release work (store signing, background downloads) is out of scope.
+- The index can grow to a few thousand rows per profile/bucket with small files; a maintenance "clear index" action (per bucket or all) belongs in the UI.
+
+## Builder notes (2026-12-15)
+
+- `s3_client` was rejected as noted above. `S3StorageClient` is GET-only (`listBuckets`, `listPage`, `openObject`), signs with SigV4 and an empty payload hash, defaults to path-style addressing and `us-east-1`, supports virtual-host mode and a base path/port, maps errors to clear messages without the secret, and supports cancellation by closing the per-request HTTP client.
+- SQLite uses only `sqlite3` ^3.9.3 native assets (`sqlite3_flutter_libs` is end-of-life). `profiles` and `scopes` persist non-secret profile metadata and `(profile, endpoint, bucket)` scope ids. `objects` adds `key_lower` for literal case-insensitive fragment matching; `objects_search` is an FTS5 trigram index kept in sync in the page transaction (new rows only, since `key_lower` cannot change for a key). `clearObjects` and profile deletion rebuild the trigram index; schema changes migrate older index files via `PRAGMA user_version = 2`. Selective fragments use FTS, short/broad fragments use `instr`.
+- `IsolateScanRunner` runs the scan in a background isolate with its own SQLite connection and storage client; `ScanManager` runs one scan at a time, queues other scopes as `waiting`, resets stale `scanning`/`waiting` states to `idle` at startup, keeps rows on restart, and clears rows only for Rescan. Rescan is also available while a scan is active.
+- Live listing skips zero-size directory-marker keys ending in `/`; folders come from `CommonPrefixes`. The index stores every listed object key.
+- Flutter 3.50 templates use `material_ui`, so all UI imports use `package:material_ui/material_ui.dart`. State is plain `ChangeNotifier` controllers.
+- Verification and platform-build status are recorded in [docs/plans/2026-12-15-s3-explorer.md](plans/2026-12-15-s3-explorer.md).
+
+## Open questions for the owner
+
+None. Everything that changes what gets built is decided above.

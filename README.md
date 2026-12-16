@@ -18,7 +18,7 @@ Nothing is shared between ideas on purpose. An idea must be easy to copy out, ar
 
 | Idea | Status | Language / stack | Short description |
 | --- | --- | --- | --- |
-| _(none yet)_ | | | |
+| [s3-explorer](ideas/s3-explorer) | active | Flutter 3.50 / Dart 3.14 + SQLite | Read-only S3-compatible browser with whole-bucket filters |
 
 Keep this table up to date when you add, pause or finish an idea.
 

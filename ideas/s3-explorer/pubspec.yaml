@@ -1,0 +1,28 @@
+name: s3_explorer
+description: "Read-only viewer for S3-compatible storage"
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.14.3
+
+dependencies:
+  flutter:
+    sdk: flutter
+  material_ui: ^1.1.0
+  crypto: ^3.0.7
+  file_selector: ^1.1.0
+  flutter_secure_storage: ^11.2.0
+  http: ^1.6.0
+  path: ^1.9.1
+  path_provider: ^2.1.6
+  sqlite3: ^3.9.3
+  xml: ^7.0.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
